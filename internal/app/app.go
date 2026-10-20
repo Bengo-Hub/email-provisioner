@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/nats-io/nats.go"
@@ -105,6 +106,33 @@ func New(ctx context.Context) (*App, error) {
 			"dkim_selector":      selector,
 			"dns_zone_file":      zoneFile,
 		})
+	})
+
+	// Delivery feedback webhook (2026-10-20) — called S2S by notifications-api when a platform
+	// admin rotates the shared signing key. Creates or updates Stalwart's webhook so bounces
+	// reach notifications-api; this service is the only one that holds the Stalwart admin login.
+	r.Put("/internal/delivery-webhook", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			URL string `json:"url"`
+			Key string `json:"key"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || body.URL == "" || body.Key == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "url and key are required"})
+			return
+		}
+		if !strings.HasPrefix(body.URL, cfg.DeliveryWebhookURLPrefix) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "url is not an allowed webhook target"})
+			return
+		}
+		if err := stalwartClient.UpsertDeliveryWebhook(r.Context(), body.URL, body.Key); err != nil {
+			log.Error("upsert delivery webhook failed", zap.Error(err)) // never log the key
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	// Real per-mailbox storage usage for a domain (plan Part 2b/5, T4) — called

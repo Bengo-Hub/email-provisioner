@@ -48,6 +48,11 @@ type Config struct {
 	InternalServiceKey      string `envconfig:"INTERNAL_SERVICE_KEY"`
 
 	SecurityJWKSURL string `envconfig:"SECURITY_JWKS_URL"`
+
+	// DeliveryWebhookURLPrefix limits where the delivery webhook may point. The internal route
+	// accepts a url, so without this any pod in the cluster could make Stalwart post bounce data
+	// to an address of its choosing. Optional with a safe default; never make it required.
+	DeliveryWebhookURLPrefix string `envconfig:"DELIVERY_WEBHOOK_URL_PREFIX" default:"http://notifications-api.notifications.svc.cluster.local:4000/"`
 }
 
 // Load reads config from the environment (and a local .env in dev).
