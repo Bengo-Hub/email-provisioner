@@ -2,6 +2,9 @@
 package config
 
 import (
+	"strings"
+	"time"
+
 	"github.com/joho/godotenv"
 	"github.com/kelseyhightower/envconfig"
 )
@@ -41,11 +44,12 @@ type Config struct {
 	MailUIBaseURL           string `envconfig:"MAIL_UI_BASE_URL" default:"https://webmail.codevertexafrica.com"`
 	PlatformFromEmail       string `envconfig:"PLATFORM_FROM_EMAIL" default:"no-reply@codevertexafrica.com"`
 
-	// SubscriptionsAPIBaseURL / InternalServiceKey: declared for the future
-	// entitlement-lookup S2S calls (Part 3E), not yet called anywhere — not
-	// required until that client actually exists.
+	// SubscriptionsAPIBaseURL is declared for future entitlement lookups and not called yet.
 	SubscriptionsAPIBaseURL string `envconfig:"SUBSCRIPTION_BASE_URL"`
-	InternalServiceKey      string `envconfig:"INTERNAL_SERVICE_KEY"`
+	// InternalServiceKey guards every /internal/* route (X-API-Key, httpware.ValidServiceKey).
+	// Optional at startup: when it is empty the routes refuse every call (fail closed) and the
+	// service logs that once, rather than refusing to start.
+	InternalServiceKey string `envconfig:"INTERNAL_SERVICE_KEY"`
 
 	SecurityJWKSURL string `envconfig:"SECURITY_JWKS_URL"`
 
@@ -53,6 +57,41 @@ type Config struct {
 	// accepts a url, so without this any pod in the cluster could make Stalwart post bounce data
 	// to an address of its choosing. Optional with a safe default; never make it required.
 	DeliveryWebhookURLPrefix string `envconfig:"DELIVERY_WEBHOOK_URL_PREFIX" default:"http://notifications-api.notifications.svc.cluster.local:4000/"`
+
+	// RedisPassword pairs with RedisAddr. Optional.
+	RedisPassword string `envconfig:"REDIS_PASSWORD"`
+
+	// Support inbound reader (ticketing Sprint 11). Every field is optional with a safe default and
+	// the reader stays off while SupportInboundAccounts is empty. It also stays off, with a log
+	// line, when Redis or object storage (OBJECT_STORAGE_*, read by httpware/objectstore) is
+	// missing, since it needs both to run safely. Never make any of these required.
+	//
+	// SupportInboundAccounts is a comma list of Stalwart mailboxes to read, for example
+	// "support@codevertexafrica.com,ingest@support.codevertexafrica.com".
+	SupportInboundAccounts string        `envconfig:"SUPPORT_INBOUND_ACCOUNTS"`
+	SupportInboundInterval time.Duration `envconfig:"SUPPORT_INBOUND_INTERVAL" default:"30s"`
+	SupportInboundBatch    int           `envconfig:"SUPPORT_INBOUND_BATCH" default:"25"`
+	// SupportInboundDomain is the forwarding domain whose local part names the tenant slug.
+	SupportInboundDomain string `envconfig:"SUPPORT_INBOUND_DOMAIN" default:"support.codevertexafrica.com"`
+	// SupportPlatformAddress is the platform tenant's own support mailbox.
+	SupportPlatformAddress    string        `envconfig:"SUPPORT_PLATFORM_ADDRESS" default:"support@codevertexafrica.com"`
+	SupportPlatformTenantSlug string        `envconfig:"SUPPORT_PLATFORM_TENANT_SLUG" default:"codevertex"`
+	SupportInboundDedupeTTL   time.Duration `envconfig:"SUPPORT_INBOUND_DEDUPE_TTL" default:"336h"`
+}
+
+// SupportAccounts splits SupportInboundAccounts into trimmed, lower-cased, de-duplicated addresses.
+func (c *Config) SupportAccounts() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range strings.Split(c.SupportInboundAccounts, ",") {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a == "" || !strings.Contains(a, "@") || seen[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	return out
 }
 
 // Load reads config from the environment (and a local .env in dev).

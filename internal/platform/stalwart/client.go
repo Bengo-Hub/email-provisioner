@@ -32,6 +32,8 @@ type Client struct {
 
 	mu        sync.Mutex
 	domainIDs map[string]string // domain name -> x:Domain id, cached for the process lifetime
+	// downloadPath is the JMAP session's downloadUrl template without scheme and host, read once.
+	downloadPath string
 }
 
 // New builds a Stalwart admin API client. baseURL is the JMAP HTTP endpoint's
@@ -54,6 +56,9 @@ type MailboxSpec struct {
 	Domain     string   `json:"domain"`
 	QuotaBytes int64    `json:"quota"`
 	Aliases    []string `json:"aliases,omitempty"`
+	// Description is an optional label stored on the x:Account (for example "Support ingest").
+	// x:Account/query already filters on name and description, so the property exists.
+	Description string `json:"description,omitempty"`
 	// Rate-limiter tier values (Part 6, Layer 1) are meant to be written
 	// directly into Stalwart's queue.limiter.inbound TOML config at
 	// license-assign time, not via any per-account JMAP field (none exists).
@@ -112,6 +117,9 @@ func (c *Client) CreateMailbox(ctx context.Context, spec MailboxSpec) (initialSe
 	}
 	if spec.QuotaBytes > 0 {
 		create["quotas"] = map[string]any{"maxDiskQuota": spec.QuotaBytes}
+	}
+	if spec.Description != "" {
+		create["description"] = spec.Description
 	}
 	if aliases, err := c.buildAliases(ctx, spec.Domain, domainID, spec.Aliases); err != nil {
 		return "", err
