@@ -17,11 +17,21 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
+
+// httpTimeout bounds every admin call so a hung Stalwart can never stall a
+// consumer or an internal route forever. Admin calls are small JMAP requests;
+// the slowest seen live (x:Account/query on a cold cache) is well under a second.
+const httpTimeout = 20 * time.Second
+
+// ErrDomainNotFound is returned when an address's domain is not hosted in Stalwart.
+var ErrDomainNotFound = errors.New("domain not hosted in Stalwart")
 
 // Client talks to Stalwart's JMAP admin API.
 type Client struct {
@@ -43,7 +53,7 @@ func New(baseURL, adminUser, adminPass string) *Client {
 		baseURL:    baseURL,
 		adminUser:  adminUser,
 		adminPass:  adminPass,
-		httpClient: &http.Client{},
+		httpClient: &http.Client{Timeout: httpTimeout},
 		domainIDs:  make(map[string]string),
 	}
 }
@@ -556,7 +566,7 @@ func (c *Client) resolveDomainID(ctx context.Context, domain string) (string, er
 	}
 	ids, _ := res["ids"].([]any)
 	if len(ids) == 0 {
-		return "", fmt.Errorf("domain %s does not exist in Stalwart (create it via the admin panel first)", domain)
+		return "", fmt.Errorf("%w: %s (create it via the admin panel first)", ErrDomainNotFound, domain)
 	}
 	id, _ := ids[0].(string)
 
@@ -564,6 +574,29 @@ func (c *Client) resolveDomainID(ctx context.Context, domain string) (string, er
 	c.domainIDs[domain] = id
 	c.mu.Unlock()
 	return id, nil
+}
+
+// MailboxExists reports whether an account with this exact address already
+// exists. A domain Stalwart does not host means no such account. Aliases are
+// not covered: x:Account/query cannot search them, so callers keep their own
+// reserved-address list for role aliases such as hello@ or billing@.
+func (c *Client) MailboxExists(ctx context.Context, email string) (bool, error) {
+	localPart, domainPart, ok := strings.Cut(strings.ToLower(strings.TrimSpace(email)), "@")
+	if !ok || localPart == "" || domainPart == "" {
+		return false, fmt.Errorf("invalid email %q", email)
+	}
+	domainID, err := c.resolveDomainID(ctx, domainPart)
+	if errors.Is(err, ErrDomainNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	id, err := c.findAccountIDByLocalPart(ctx, domainID, localPart, localPart+"@"+domainPart)
+	if err != nil {
+		return false, err
+	}
+	return id != "", nil
 }
 
 // findAccountIDByLocalPart returns the existing account's id, or "" if none

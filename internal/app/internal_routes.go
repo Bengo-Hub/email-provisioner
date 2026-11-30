@@ -138,6 +138,20 @@ func mountInternal(r chi.Router, cfg *config.Config, log *zap.Logger, sc *stalwa
 			writeJSON(w, http.StatusOK, summary)
 		})
 
+		// Existence check used by subscriptions-api before it lets a tenant assign
+		// an address, so a tenant can never claim (and later suspend) a mailbox
+		// that already exists for someone else.
+		ir.Get("/mailboxes/{email}", func(w http.ResponseWriter, r *http.Request) {
+			email := chi.URLParam(r, "email")
+			exists, err := sc.MailboxExists(r.Context(), email)
+			if err != nil {
+				log.Error("mailbox existence check failed", zap.String("email", email), zap.Error(err))
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "mail server lookup failed"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"email": email, "exists": exists})
+		})
+
 		// Permanent mailbox delete, for a platform admin flow.
 		ir.Delete("/mailboxes/{email}", func(w http.ResponseWriter, r *http.Request) {
 			email := chi.URLParam(r, "email")

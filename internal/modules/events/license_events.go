@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	sharedevents "github.com/Bengo-Hub/shared-events"
@@ -156,7 +157,9 @@ func (h *Handler) handleLicenseEvent(msg *nats.Msg) {
 		return
 	}
 
-	switch ev.EventType {
+	// Lower-cased because subscriptions-api published manual assigns as
+	// "license.ASSIGNED" until 2026-11-30, which this switch silently ignored.
+	switch strings.ToLower(ev.EventType) {
 	case "license.assigned":
 		spec := stalwart.MailboxSpec{
 			Email:               p.Email,
