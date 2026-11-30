@@ -77,6 +77,13 @@ type Config struct {
 	SupportPlatformAddress    string        `envconfig:"SUPPORT_PLATFORM_ADDRESS" default:"support@codevertexafrica.com"`
 	SupportPlatformTenantSlug string        `envconfig:"SUPPORT_PLATFORM_TENANT_SLUG" default:"codevertex"`
 	SupportInboundDedupeTTL   time.Duration `envconfig:"SUPPORT_INBOUND_DEDUPE_TTL" default:"336h"`
+
+	// Mail retention job. Trash and Junk are expunged by Stalwart itself; this
+	// job purges Drafts idle for MailDraftsRetention (owner decision
+	// 2026-11-30: 30 days). 0 turns it off. It needs Redis for its lease and
+	// stays off, with a log line, when REDIS_ADDR is unset.
+	MailDraftsRetention   time.Duration `envconfig:"MAIL_DRAFTS_RETENTION" default:"720h"`
+	MailRetentionInterval time.Duration `envconfig:"MAIL_RETENTION_INTERVAL" default:"1h"`
 }
 
 // SupportAccounts splits SupportInboundAccounts into trimmed, lower-cased, de-duplicated addresses.

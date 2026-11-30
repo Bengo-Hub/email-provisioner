@@ -12,6 +12,7 @@ import (
 
 	"github.com/bengobox/email-provisioner/internal/config"
 	events "github.com/bengobox/email-provisioner/internal/modules/events"
+	"github.com/bengobox/email-provisioner/internal/modules/retention"
 	"github.com/bengobox/email-provisioner/internal/modules/supportinbound"
 	"github.com/bengobox/email-provisioner/internal/platform/stalwart"
 )
@@ -24,7 +25,9 @@ type App struct {
 	server *http.Server
 	// inbound is the support inbound reader, nil while it is off.
 	inbound *supportinbound.Reader
-	closers []func()
+	// retention purges idle drafts, nil while it is off.
+	retention *retention.Job
+	closers   []func()
 }
 
 // New builds the app: config, logger, Stalwart client, NATS connection and subscriptions, the
@@ -64,7 +67,10 @@ func New(ctx context.Context) (*App, error) {
 	}
 
 	a := &App{cfg: cfg, log: log, nats: nc}
-	a.inbound, a.closers = buildSupportInbound(ctx, cfg, log, stalwartClient, js)
+	rdb, closers := buildRedis(ctx, cfg, log)
+	a.closers = closers
+	a.inbound = buildSupportInbound(cfg, log, stalwartClient, js, rdb)
+	a.retention = buildRetention(cfg, log, stalwartClient, rdb)
 
 	r := chi.NewRouter()
 	r.Get("/healthz/live", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -88,6 +94,9 @@ func New(ctx context.Context) (*App, error) {
 func (a *App) Run(ctx context.Context) error {
 	if a.inbound != nil {
 		go a.inbound.Run(ctx)
+	}
+	if a.retention != nil {
+		go a.retention.Run(ctx)
 	}
 
 	errCh := make(chan error, 1)
