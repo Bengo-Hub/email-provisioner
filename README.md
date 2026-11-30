@@ -19,6 +19,7 @@ Every `/internal/*` route requires the header `X-API-Key` equal to `INTERNAL_SER
 | `GET /internal/domains/{domain}/usage-summary` | subscriptions-api | real per-mailbox storage use |
 | `POST /internal/accounts` | operators, setup scripts | create a mailbox outside the license flow |
 | `PUT /internal/delivery-webhook` | notifications-api | create or update Stalwart's bounce webhook |
+| `GET /internal/mailboxes/{email}` | subscriptions-api | whether Stalwart already has this address; licence assignment refuses an existing one |
 | `DELETE /internal/mailboxes/{email}` | platform admin flows | permanently delete a mailbox |
 
 Each caller must send the same `INTERNAL_SERVICE_KEY` that this service holds (Kubernetes Secret `email-provisioner-env`).
@@ -68,6 +69,14 @@ The envelope carries `tenant_slug` (the tenant's slug, or the platform slug). `t
 
 The reader does not depend on a Stalwart catch-all setting. Point the forwarding domain at one ingest mailbox (a Stalwart routing rule or alias that sends `*@support.codevertexafrica.com` there) and list that mailbox in `SUPPORT_INBOUND_ACCOUNTS`. The tenant still comes from the delivered-to address. The exact Stalwart property for a domain catch-all is not confirmed yet and must be checked against the live `GET /api/schema` before anyone sets it.
 
+## Mail retention job
+
+Trash and Junk are expunged by Stalwart itself: `x:DataRetention.expungeTrashAfter` is 24 hours and runs hourly at minute 15 (set 2026-12-01; the setting covers both folders). Stalwart has no setting for Drafts, so this service purges drafts that have not been saved for `MAIL_DRAFTS_RETENTION` (default 30 days).
+
+The job runs every `MAIL_RETENTION_INTERVAL` with up to 10% jitter, under a Redis lease so only one pod runs it. Each account gets a 2-minute timeout and at most 25 batches of 200 messages per run. After 3 consecutive failing accounts the run stops and logs an error, so a down mail server is not hammered. It stays off, with a log line, when `MAIL_DRAFTS_RETENTION` is 0 or Redis is missing.
+
+Tenant-level overrides are not built yet: they need the tenant mail policy store planned for the admin console (Phase 3 of `.claude/plans/codevertex-mail-market-ready-2026-11-30.md`).
+
 ## Configuration
 
 | Variable | Default | Notes |
@@ -76,7 +85,9 @@ The reader does not depend on a Stalwart catch-all setting. Point the forwarding
 | `STALWART_ADMIN_URL`, `STALWART_ADMIN_PASSWORD` | required | |
 | `STALWART_ADMIN_USER` | `admin` | |
 | `INTERNAL_SERVICE_KEY` | empty | empty refuses every `/internal` call |
-| `REDIS_ADDR`, `REDIS_PASSWORD` | empty | needed by the support reader |
+| `REDIS_ADDR`, `REDIS_PASSWORD` | empty | needed by the support reader and the retention job (one shared client) |
+| `MAIL_DRAFTS_RETENTION` | `720h` | drafts idle this long are purged; `0` turns the job off |
+| `MAIL_RETENTION_INTERVAL` | `1h` | time between retention runs |
 | `SUPPORT_INBOUND_ACCOUNTS` | empty | comma list of mailboxes; empty keeps the reader off |
 | `SUPPORT_INBOUND_INTERVAL` | `30s` | clamped to 10s to 10m |
 | `SUPPORT_INBOUND_BATCH` | `25` | messages per mailbox per tick, at most 100 |
@@ -85,5 +96,7 @@ The reader does not depend on a Stalwart catch-all setting. Point the forwarding
 | `SUPPORT_PLATFORM_TENANT_SLUG` | `codevertex` | |
 | `SUPPORT_INBOUND_DEDUPE_TTL` | `336h` | how long a published Message-ID is remembered |
 | `OBJECT_STORAGE_*` | empty | read by httpware/objectstore |
+
+Every Stalwart admin call has a 20-second timeout.
 
 No setting here may ever be `required:"true"` except the three that always were. A required field once crash-looped this service in production.
