@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -657,9 +658,19 @@ func (c *Client) buildAliases(ctx context.Context, primaryDomain, primaryDomainI
 				return nil, fmt.Errorf("resolve alias domain %s: %w", aliasDomain, err)
 			}
 		}
-		out = append(out, map[string]any{"name": aliasLocal, "domainId": domainID, "enabled": true})
+		out = append(out, map[string]any{"name": aliasLocal, "domainId": domainID, aliasEnabledField(): true})
 	}
 	return out, nil
+}
+
+// aliasEnabledField is the x:EmailAlias flag name: "enabled" on Stalwart
+// v0.16, "enable" on v1 (SCHEMA_CHANGES.md). STALWART_SCHEMA=v1 switches it
+// at the v1 cutover (plan: .claude/plans/stalwart-v1-upgrade-2026-12-01.md).
+func aliasEnabledField() string {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("STALWART_SCHEMA")), "v1") {
+		return "enable"
+	}
+	return "enabled"
 }
 
 func generateSecret() (string, error) {
