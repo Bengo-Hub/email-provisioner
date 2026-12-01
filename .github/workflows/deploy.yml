@@ -130,6 +130,7 @@ jobs:
         if: needs.sync-secrets.outputs.result != 'synced'
         run: |
           echo "DEPLOY=true" >> $GITHUB_ENV
+          echo "SETUP_DATABASES=true" >> $GITHUB_ENV
           echo "NAMESPACE=email" >> $GITHUB_ENV
           echo "ENV_SECRET_NAME=email-provisioner-env" >> $GITHUB_ENV
           echo "REGISTRY_SERVER=docker.io" >> $GITHUB_ENV
@@ -170,6 +171,10 @@ jobs:
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
           GITHUB_SHA: ${{ github.sha }}
           DEPLOY: true
+          # Creates the admin audit database (email_provisioner) when it is missing. With no
+          # POSTGRES_PASSWORD secret the devops scripts read the admin password from the cluster.
+          SETUP_DATABASES: true
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
           NAMESPACE: email
           APP_NAME: email-provisioner
           GIT_USER: "Email Provisioner Bot"

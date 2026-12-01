@@ -11,8 +11,8 @@ import (
 
 // Config is email-provisioner's full runtime configuration. This service is
 // deliberately a "dumb bridge" (see .claude/plans/codevertex-email-hosting-service-plan.md
-// Part 3) — it owns no database of its own, only NATS consumption + calls out to
-// Stalwart's REST API and to subscriptions-api for entitlement lookups.
+// Part 3): NATS consumption plus calls out to Stalwart's REST API. Its only database is the
+// optional admin audit log (PostgresURL below).
 type Config struct {
 	Port int `envconfig:"PORT" default:"8080"`
 
@@ -84,6 +84,13 @@ type Config struct {
 	// stays off, with a log line, when REDIS_ADDR is unset.
 	MailDraftsRetention   time.Duration `envconfig:"MAIL_DRAFTS_RETENTION" default:"720h"`
 	MailRetentionInterval time.Duration `envconfig:"MAIL_RETENTION_INTERVAL" default:"1h"`
+
+	// The service's own database holds only the webmail admin audit log (Phase 3, 2026-12-01).
+	// Both are optional: with no URL, or an unreachable database, every other route and consumer
+	// keeps working and the audit routes answer 503. POSTGRES_MIGRATE_URL (direct Postgres,
+	// bypassing PgBouncer) is preferred for the advisory-locked migration.
+	PostgresURL        string `envconfig:"POSTGRES_URL"`
+	PostgresMigrateURL string `envconfig:"POSTGRES_MIGRATE_URL"`
 }
 
 // SupportAccounts splits SupportInboundAccounts into trimmed, lower-cased, de-duplicated addresses.

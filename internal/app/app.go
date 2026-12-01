@@ -11,8 +11,10 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/bengobox/email-provisioner/internal/config"
+	"github.com/bengobox/email-provisioner/internal/modules/adminaudit"
 	events "github.com/bengobox/email-provisioner/internal/modules/events"
 	"github.com/bengobox/email-provisioner/internal/modules/retention"
+	"github.com/bengobox/email-provisioner/internal/modules/setuplink"
 	"github.com/bengobox/email-provisioner/internal/modules/supportinbound"
 	"github.com/bengobox/email-provisioner/internal/platform/stalwart"
 )
@@ -81,7 +83,17 @@ func New(ctx context.Context) (*App, error) {
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
-	mountInternal(r, cfg, log, stalwartClient)
+	// Admin audit log: migrates in the background and never blocks startup or readiness.
+	audit := &adminaudit.Holder{}
+	a.closers = append(a.closers, audit.Start(ctx, log, cfg.PostgresURL, cfg.PostgresMigrateURL))
+	mountInternal(r, cfg, log, stalwartClient, adminDeps{
+		log:       log,
+		audit:     audit,
+		mailboxes: stalwartClient,
+		links: setuplink.Sender{
+			Secret: cfg.ProvisioningTokenSecret, BaseURL: cfg.MailUIBaseURL, From: cfg.PlatformFromEmail, Mail: stalwartClient,
+		},
+	})
 
 	a.server = &http.Server{
 		Addr:    ":" + strconv.Itoa(cfg.Port),

@@ -18,15 +18,10 @@ import (
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
 
+	"github.com/bengobox/email-provisioner/internal/modules/setuplink"
 	"github.com/bengobox/email-provisioner/internal/platform/backoff"
 	"github.com/bengobox/email-provisioner/internal/platform/stalwart"
-	"github.com/bengobox/email-provisioner/internal/platform/token"
 )
-
-// setupTokenTTL bounds how long a "choose your password" link stays valid —
-// long enough for a tenant admin to forward it, short enough that a stale
-// unused link isn't a standing risk.
-const setupTokenTTL = 72 * time.Hour
 
 // Licence consumer retry policy. licenseMaxDeliver must match the durable's MaxDeliver: on that
 // delivery a failure is dead-lettered and acked instead of handed back to JetStream, which would
@@ -378,6 +373,11 @@ func (h *Handler) handleLicenseEvent(ctx context.Context, ev *sharedevents.Event
 	return nil
 }
 
+// setupLinks is the shared setup-link sender built from this handler's config.
+func (h *Handler) setupLinks() setuplink.Sender {
+	return setuplink.Sender{Secret: h.tokenSecret, BaseURL: h.mailUIBaseURL, From: h.fromEmail, Mail: h.stalwart}
+}
+
 // sendSetupNotification delivers a signed, time-limited "choose your
 // password" link for a freshly provisioned mailbox to its owner's existing,
 // already-reachable contact address. Best-effort: a delivery failure here
@@ -395,27 +395,11 @@ func (h *Handler) sendSetupNotification(ctx context.Context, tenantID uuid.UUID,
 			zap.String("mailbox", mailboxEmail))
 		return
 	}
-	setupToken := token.GenerateSetupToken(h.tokenSecret, mailboxEmail, setupTokenTTL)
-	setupURL := fmt.Sprintf("%s/setup?token=%s", h.mailUIBaseURL, setupToken)
-
-	subject := "Your Codevertex mailbox is ready"
-	body := fmt.Sprintf(
-		"Your new mailbox %s has been created.\n\n"+
-			"Choose your password here (link expires in 72 hours):\n%s\n\n"+
-			"If you weren't expecting this, you can ignore this message.",
-		mailboxEmail, setupURL,
-	)
+	kind := setuplink.Created
 	if reactivated {
-		subject = "Your Codevertex mailbox is active again"
-		body = fmt.Sprintf(
-			"The mailbox %s has been reactivated. Mail received while it was suspended is still there.\n\n"+
-				"Choose a new password here (link expires in 72 hours):\n%s\n\n"+
-				"If you weren't expecting this, you can ignore this message.",
-			mailboxEmail, setupURL,
-		)
+		kind = setuplink.Reactivated
 	}
-
-	if err := h.stalwart.SendSystemEmail(ctx, h.fromEmail, notifyEmail, subject, body); err != nil {
+	if err := h.setupLinks().Send(ctx, mailboxEmail, notifyEmail, kind); err != nil {
 		h.log.Error("send mailbox setup notification failed",
 			zap.String("mailbox", mailboxEmail), zap.String("notify_email", notifyEmail), zap.Error(err))
 		h.publishMailboxEvent("email.mailbox.setup_notification_failed", tenantID, mailboxEmail, map[string]any{

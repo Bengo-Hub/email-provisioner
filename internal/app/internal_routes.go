@@ -22,9 +22,10 @@ const maxQuotaMB = 100 * 1024
 // Callers found on 2026-11-17: subscriptions-api (domains, usage summary), notifications-api
 // (delivery webhook) and auth-api (mail-stats). No caller of the mailbox delete route exists in
 // mail-ui's source today (it deletes through Stalwart directly).
-func mountInternal(r chi.Router, cfg *config.Config, log *zap.Logger, sc *stalwart.Client) {
+func mountInternal(r chi.Router, cfg *config.Config, log *zap.Logger, sc *stalwart.Client, admin adminDeps) {
 	r.Route("/internal", func(ir chi.Router) {
 		ir.Use(requireServiceKey(cfg.InternalServiceKey, log))
+		mountAdmin(ir, admin)
 
 		// Mail queue depth for auth-api's platform monitoring dashboard.
 		ir.Get("/mail-stats", func(w http.ResponseWriter, r *http.Request) {

@@ -10,13 +10,14 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/bengobox/email-provisioner/internal/config"
+	"github.com/bengobox/email-provisioner/internal/modules/adminaudit"
 )
 
 // newTestRouter mounts the internal routes with no Stalwart client behind them.
 func newTestRouter(t *testing.T, key string) http.Handler {
 	t.Helper()
 	r := chi.NewRouter()
-	mountInternal(r, &config.Config{InternalServiceKey: key}, zap.NewNop(), nil)
+	mountInternal(r, &config.Config{InternalServiceKey: key}, zap.NewNop(), nil, adminDeps{log: zap.NewNop(), audit: &adminaudit.Holder{}})
 	return r
 }
 

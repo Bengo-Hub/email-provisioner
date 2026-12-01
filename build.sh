@@ -18,14 +18,14 @@ success() { echo -e "\033[0;32m[SUCCESS]\033[0m $1"; }
 warn()    { echo -e "\033[1;33m[WARN]\033[0m $1"; }
 error()   { echo -e "\033[0;31m[ERROR]\033[0m $1"; }
 
-# Configuration — email-provisioner owns no database (SETUP_DATABASES stays
-# false), see .claude/plans/codevertex-email-hosting-service-plan.md Part 3E.
+# Configuration. email-provisioner's only database holds the webmail admin audit
+# log (Phase 3, 2026-12-01); CI sets SETUP_DATABASES=true so it gets created.
 APP_NAME=${APP_NAME:-"email-provisioner"}
 NAMESPACE=${NAMESPACE:-"email"}
 DEPLOY=${DEPLOY:-false}
 SETUP_DATABASES=${SETUP_DATABASES:-false}
 ENV_SECRET_NAME=${ENV_SECRET_NAME:-"email-provisioner-env"}
-SERVICE_DB_NAME=${SERVICE_DB_NAME:-""}
+SERVICE_DB_NAME=${SERVICE_DB_NAME:-"email_provisioner"}
 
 REGISTRY_SERVER=${REGISTRY_SERVER:-docker.io}
 REGISTRY_NAMESPACE=${REGISTRY_NAMESPACE:-codevertex}
@@ -120,13 +120,26 @@ if [[ ! -d "$DEVOPS_DIR" ]]; then
   git clone "$CLONE_URL" "$DEVOPS_DIR" || warn "Unable to clone devops-k8s. Some deployment steps may fail."
 fi
 
-# No SETUP_DATABASES block — this service owns no database.
+# The admin audit database. The service starts without it (the audit routes answer 503), so a
+# failure here is a warning, not a failed deploy.
+if [[ "$SETUP_DATABASES" == "true" && -d "$DEVOPS_DIR" ]]; then
+  CREATE_DB_SCRIPT="${DEVOPS_DIR}/scripts/infrastructure/create-service-database.sh"
+  if [[ -f "$CREATE_DB_SCRIPT" ]]; then
+    info "Creating database '${SERVICE_DB_NAME}'..."
+    chmod +x "$CREATE_DB_SCRIPT"
+    SERVICE_DB_NAME="$SERVICE_DB_NAME" APP_NAME="$APP_NAME" NAMESPACE="$NAMESPACE" \
+    POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-}" \
+    bash "$CREATE_DB_SCRIPT" || warn "Database creation failed"
+  fi
+fi
 
 CREATE_SECRETS_SCRIPT="${DEVOPS_DIR}/scripts/infrastructure/create-service-secrets.sh"
 if [[ -d "$DEVOPS_DIR" && -f "$CREATE_SECRETS_SCRIPT" ]]; then
   info "Configuring service secrets using centralized script..."
   chmod +x "$CREATE_SECRETS_SCRIPT"
   SERVICE_NAME="$APP_NAME" NAMESPACE="$NAMESPACE" SECRET_NAME="$ENV_SECRET_NAME" \
+  DB_NAME="$SERVICE_DB_NAME" DB_USER="${SERVICE_DB_NAME}_user" \
+  POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-}" \
   bash "$CREATE_SECRETS_SCRIPT" || { error "Secret setup failed"; exit 1; }
   success "Service secrets configured"
 fi
