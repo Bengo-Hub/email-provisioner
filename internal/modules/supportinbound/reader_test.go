@@ -18,12 +18,19 @@ type fakeMail struct {
 	emails    map[string]stalwart.InboundEmail
 	seen      map[string]bool
 	failSeen  int // MarkSeen fails this many times, like a crash between publish and seen
+	failQuery int // QueryUnseen fails this many times, like Stalwart being down
+	queries   int
 	downloads int
 }
 
 func (f *fakeMail) AccountIDForEmail(context.Context, string) (string, error) { return "acc1", nil }
 func (f *fakeMail) InboxID(context.Context, string) (string, error)           { return "inbox", nil }
 func (f *fakeMail) QueryUnseen(_ context.Context, _, _ string, _ int) ([]string, error) {
+	f.queries++
+	if f.failQuery > 0 {
+		f.failQuery--
+		return nil, errors.New("stalwart unavailable")
+	}
 	var ids []string
 	for id := range f.emails {
 		if !f.seen[id] {
@@ -105,6 +112,9 @@ func TestReaderPublishesOnceAcrossCrashBeforeSeen(t *testing.T) {
 	if mail.seen["e1"] {
 		t.Fatal("message should still be unseen after the failed MarkSeen")
 	}
+	// The failed MarkSeen put the mailbox in backoff; the next poll comes one interval later.
+	later := time.Now().Add(time.Minute)
+	r.now = func() time.Time { return later }
 	r.Tick(context.Background()) // must not publish again
 	if !mail.seen["e1"] {
 		t.Fatal("message should be seen after the second tick")
@@ -152,6 +162,71 @@ func TestReaderLeavesMessageUnseenWhenDedupeIsDown(t *testing.T) {
 	newTestReader(mail, pub, dedup).Tick(context.Background())
 	if len(pub.events) != 0 || mail.seen["e1"] {
 		t.Fatalf("with dedupe down nothing may be published or marked seen")
+	}
+}
+
+func TestReaderBacksOffFailingMailboxAndResetsOnSuccess(t *testing.T) {
+	mail := &fakeMail{emails: map[string]stalwart.InboundEmail{}, seen: map[string]bool{}, failQuery: 3}
+	r := newTestReader(mail, &fakePub{}, NewMemoryDeduper(time.Hour))
+	clock := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	r.now = func() time.Time { return clock }
+	addr := r.cfg.Accounts[0]
+
+	// Each failure skips the mailbox for a growing, capped time.
+	var lastWait time.Duration
+	for failure := 1; failure <= 3; failure++ {
+		r.Tick(context.Background())
+		if mail.queries != failure {
+			t.Fatalf("failure %d: %d queries, want %d", failure, mail.queries, failure)
+		}
+		wait := r.backoffs[addr].until.Sub(clock)
+		if r.backoffs[addr].failures != failure || wait <= 0 || wait > accountBackoffCap {
+			t.Fatalf("failure %d: backoff %+v wait %v", failure, r.backoffs[addr], wait)
+		}
+		if failure > 1 && wait < lastWait/2 {
+			t.Fatalf("failure %d: wait %v did not grow from %v", failure, wait, lastWait)
+		}
+		lastWait = wait
+
+		// Still inside the backoff: the mailbox is skipped, Stalwart is not called.
+		clock = clock.Add(wait - time.Second)
+		r.Tick(context.Background())
+		if mail.queries != failure {
+			t.Fatalf("failure %d: polled during backoff", failure)
+		}
+		clock = clock.Add(time.Second)
+	}
+
+	// Past the backoff the poll succeeds and the backoff is cleared.
+	r.Tick(context.Background())
+	if mail.queries != 4 {
+		t.Fatalf("want a poll after the backoff, queries %d", mail.queries)
+	}
+	if _, still := r.backoffs[addr]; still {
+		t.Fatal("backoff should reset after a successful poll")
+	}
+	r.Tick(context.Background())
+	if mail.queries != 5 {
+		t.Fatalf("a healthy mailbox is polled every tick, queries %d", mail.queries)
+	}
+}
+
+func TestReaderBackoffIsCapped(t *testing.T) {
+	mail := &fakeMail{emails: map[string]stalwart.InboundEmail{}, seen: map[string]bool{}, failQuery: 1000}
+	r := newTestReader(mail, &fakePub{}, NewMemoryDeduper(time.Hour))
+	clock := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	r.now = func() time.Time { return clock }
+	addr := r.cfg.Accounts[0]
+	for i := 0; i < 20; i++ {
+		r.Tick(context.Background())
+		wait := r.backoffs[addr].until.Sub(clock)
+		if wait > accountBackoffCap {
+			t.Fatalf("wait %v above the cap", wait)
+		}
+		clock = clock.Add(wait)
+	}
+	if mail.queries != 20 {
+		t.Fatalf("queries %d, want one per elapsed backoff", mail.queries)
 	}
 }
 

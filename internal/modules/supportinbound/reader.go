@@ -18,6 +18,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/bengobox/email-provisioner/internal/platform/backoff"
 	"github.com/bengobox/email-provisioner/internal/platform/stalwart"
 )
 
@@ -59,6 +60,23 @@ type Reader struct {
 	mu       sync.Mutex
 	accounts map[string]mailboxRef // address -> resolved account and inbox
 	attempts map[string]int        // dedupe key -> failed attachment attempts
+	backoffs map[string]accountBackoff
+
+	now func() time.Time
+}
+
+// accountBackoffCap bounds how long a failing mailbox is skipped between polls.
+const accountBackoffCap = 15 * time.Minute
+
+// accountBackoffAlertAfter is the run of failed polls after which each failure is logged as an
+// error rather than a warning.
+const accountBackoffAlertAfter = 5
+
+// accountBackoff tracks a mailbox whose polls keep failing, so it is retried at a growing,
+// jittered interval instead of every tick.
+type accountBackoff struct {
+	failures int
+	until    time.Time
 }
 
 type mailboxRef struct{ accountID, inboxID string }
@@ -76,7 +94,8 @@ func New(log *zap.Logger, cfg Config, mail Mail, store BlobStore, pub Publisher,
 	}
 	return &Reader{
 		log: log.Named("support_inbound"), cfg: cfg, mail: mail, store: store, pub: pub, dedup: dedup, guard: guard,
-		accounts: map[string]mailboxRef{}, attempts: map[string]int{},
+		accounts: map[string]mailboxRef{}, attempts: map[string]int{}, backoffs: map[string]accountBackoff{},
+		now: time.Now,
 	}
 }
 
@@ -103,16 +122,63 @@ func (r *Reader) Tick(ctx context.Context) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			actx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			if err := r.pollAccount(actx, addr); err != nil {
-				r.log.Warn("support inbound poll failed", zap.String("account", addr), zap.Error(err))
+			start := r.now()
+			if r.inBackoff(addr, start) {
+				continue
 			}
+			actx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			err := r.pollAccount(actx, addr)
 			cancel()
+			if err != nil {
+				r.recordFailure(addr, start, err)
+			} else {
+				r.recordSuccess(addr)
+			}
 		}
 		return nil
 	})
 	if err != nil && ctx.Err() == nil {
 		r.log.Warn("support inbound tick skipped", zap.Bool("ran", ran), zap.Error(err))
+	}
+}
+
+// inBackoff reports whether addr is still waiting out a backoff at now.
+func (r *Reader) inBackoff(addr string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, ok := r.backoffs[addr]
+	return ok && now.Before(b.until)
+}
+
+// recordFailure puts addr into backoff. The delay starts at half an interval, so a short blip
+// still retries on the next tick, doubles per consecutive failure with jitter, and is capped at
+// accountBackoffCap.
+func (r *Reader) recordFailure(addr string, start time.Time, err error) {
+	r.mu.Lock()
+	b := r.backoffs[addr]
+	b.failures++
+	delay := backoff.Delay(b.failures, r.cfg.Interval/2, accountBackoffCap)
+	b.until = start.Add(delay)
+	r.backoffs[addr] = b
+	r.mu.Unlock()
+
+	fields := []zap.Field{zap.String("account", addr), zap.Int("consecutive_failures", b.failures),
+		zap.Duration("retry_in", delay), zap.Error(err)}
+	if b.failures >= accountBackoffAlertAfter {
+		r.log.Error("support inbound mailbox keeps failing, polling it in backoff", fields...)
+		return
+	}
+	r.log.Warn("support inbound poll failed, mailbox in backoff", fields...)
+}
+
+// recordSuccess clears any backoff for addr.
+func (r *Reader) recordSuccess(addr string) {
+	r.mu.Lock()
+	b, ok := r.backoffs[addr]
+	delete(r.backoffs, addr)
+	r.mu.Unlock()
+	if ok {
+		r.log.Info("support inbound mailbox recovered", zap.String("account", addr), zap.Int("after_failures", b.failures))
 	}
 }
 

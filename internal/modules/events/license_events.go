@@ -8,6 +8,7 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
 
+	"github.com/bengobox/email-provisioner/internal/platform/backoff"
 	"github.com/bengobox/email-provisioner/internal/platform/stalwart"
 	"github.com/bengobox/email-provisioner/internal/platform/token"
 )
@@ -26,6 +28,47 @@ import (
 // unused link isn't a standing risk.
 const setupTokenTTL = 72 * time.Hour
 
+// Licence consumer retry policy. licenseMaxDeliver must match the durable's MaxDeliver: on that
+// delivery a failure is dead-lettered and acked instead of handed back to JetStream, which would
+// otherwise drop it silently. The consumer options themselves (AckWait, DeliverNew, MaxDeliver) are
+// left as they were: nats.go refuses to bind to an existing durable whose config differs, and the
+// subscribe helper treats that as non-retryable, which would leave the consumer silently dead.
+const (
+	licenseMaxDeliver = 5
+	// licenseHandleTimeout bounds one delivery. Stalwart calls have their own 20 s HTTP timeout,
+	// and assigning a mailbox makes a few of them.
+	licenseHandleTimeout = 60 * time.Second
+	// licenseHeartbeat keeps the message in progress while a slow delivery runs, since the
+	// handle timeout is longer than the durable's 30 s AckWait.
+	licenseHeartbeat = 10 * time.Second
+	licenseRetryBase = 10 * time.Second
+	licenseRetryCap  = 5 * time.Minute
+	// licenseDeadLetterSubject is deliberately outside email.license.>: the subscription stream
+	// stores email.>, so a dead letter there would be redelivered to this very consumer. Stored
+	// in that stream, it stays visible for replay.
+	licenseDeadLetterSubject = "email.deadletter.license"
+	// userDeactivatedTimeout bounds the lockout of a deactivated user's mailbox.
+	userDeactivatedTimeout = 30 * time.Second
+)
+
+// mailboxAPI is the part of the Stalwart client the event handler uses.
+type mailboxAPI interface {
+	CreateMailbox(ctx context.Context, spec stalwart.MailboxSpec) (string, error)
+	UpdateQuota(ctx context.Context, email string, quotaBytes int64) error
+	SuspendMailbox(ctx context.Context, email string) error
+	ArchiveMailbox(ctx context.Context, email string) error
+	SendSystemEmail(ctx context.Context, fromEmail, toEmail, subject, textBody string) error
+}
+
+// jsMessage is the part of a JetStream message the licence consumer acks through. *nats.Msg
+// satisfies it; tests use a fake.
+type jsMessage interface {
+	Ack(opts ...nats.AckOpt) error
+	NakWithDelay(delay time.Duration, opts ...nats.AckOpt) error
+	InProgress(opts ...nats.AckOpt) error
+	Metadata() (*nats.MsgMetadata, error)
+}
+
 // Handler dispatches email.license.* and auth.user.deactivated events to the
 // Stalwart client, and publishes email.mailbox.* outbound events for others
 // to react to (plan Part 3E). email-provisioner owns no database, so these
@@ -34,8 +77,9 @@ const setupTokenTTL = 72 * time.Hour
 // them to.
 type Handler struct {
 	log      *zap.Logger
-	stalwart *stalwart.Client
-	nats     *nats.Conn
+	stalwart mailboxAPI
+	// publish sends a core NATS message; set by Subscribe from the connection.
+	publish func(subject string, data []byte) error
 
 	// Credential-delivery config — see config.go's ProvisioningTokenSecret
 	// comment for why a signed link, not a raw password, is what gets sent.
@@ -69,7 +113,9 @@ func New(log *zap.Logger, stalwartClient *stalwart.Client, tokenSecret, mailUIBa
 // stays on core QueueSubscribe: it's published as a plain core NATS message
 // by auth-api, not through any outbox/stream.
 func (h *Handler) Subscribe(conn *nats.Conn, js nats.JetStreamContext) error {
-	h.nats = conn
+	if conn != nil {
+		h.publish = conn.Publish
+	}
 
 	const licenseDurable = "mail-license-events"
 	sharedevents.SubscribeQueueWithRebind(
@@ -78,14 +124,11 @@ func (h *Handler) Subscribe(conn *nats.Conn, js nats.JetStreamContext) error {
 		"subscription", // stream that owns email.> per subscriptions-api's RequiredSubjects
 		"email.license.>",
 		licenseDurable,
-		func(msg *nats.Msg) {
-			h.handleLicenseEvent(msg)
-			_ = msg.Ack()
-		},
+		func(msg *nats.Msg) { h.onLicenseMsg(msg, msg.Data) },
 		nats.Durable(licenseDurable),
 		nats.AckExplicit(),
 		nats.DeliverNew(),
-		nats.MaxDeliver(5),
+		nats.MaxDeliver(licenseMaxDeliver),
 		nats.AckWait(30*time.Second),
 		nats.ManualAck(),
 	)
@@ -100,7 +143,7 @@ func (h *Handler) Subscribe(conn *nats.Conn, js nats.JetStreamContext) error {
 // publish is logged, never fatal to the caller's own Stalwart operation,
 // which has already succeeded or failed on its own terms by this point.
 func (h *Handler) publishMailboxEvent(eventType string, tenantID uuid.UUID, email string, extra map[string]any) {
-	if h.nats == nil {
+	if h.publish == nil {
 		return
 	}
 	payload := map[string]any{"email": email}
@@ -113,7 +156,7 @@ func (h *Handler) publishMailboxEvent(eventType string, tenantID uuid.UUID, emai
 		h.log.Error("marshal outbound mailbox event failed", zap.String("event_type", eventType), zap.Error(err))
 		return
 	}
-	if err := h.nats.Publish(eventType, data); err != nil {
+	if err := h.publish(eventType, data); err != nil {
 		h.log.Error("publish outbound mailbox event failed", zap.String("event_type", eventType), zap.Error(err))
 	}
 }
@@ -137,15 +180,105 @@ type licensePayload struct {
 	NotifyEmail string `json:"notify_email"`
 }
 
-func (h *Handler) handleLicenseEvent(msg *nats.Msg) {
-	ctx := context.Background()
-
-	ev, err := sharedevents.FromJSON(msg.Data)
+// onLicenseMsg handles one delivery of an email.license.* message. Success and an undecodable
+// payload are acked. A failed Stalwart call is handed back with an exponentially growing, jittered
+// delay; on the last allowed delivery it is dead-lettered with its reason, logged as an error and
+// acked, so a failure is never lost silently and never retried in a tight loop.
+func (h *Handler) onLicenseMsg(m jsMessage, data []byte) {
+	ev, err := sharedevents.FromJSON(data)
 	if err != nil {
-		h.log.Error("decode email.license event failed", zap.Error(err))
+		// Retrying cannot fix a malformed payload.
+		h.log.Error("decode email.license event failed, dropping it", zap.Error(err))
+		h.ack(m)
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), licenseHandleTimeout)
+	stopHeartbeat := heartbeat(ctx, m, licenseHeartbeat)
+	err = h.handleLicenseEvent(ctx, ev)
+	stopHeartbeat()
+	cancel()
+	if err == nil {
+		h.ack(m)
+		return
+	}
+
+	attempt := 1
+	if md, mdErr := m.Metadata(); mdErr == nil && md.NumDelivered > 0 {
+		attempt = int(md.NumDelivered)
+	} else if mdErr != nil {
+		h.log.Warn("email.license message metadata unavailable, treating as first delivery", zap.Error(mdErr))
+	}
+	log := h.log.With(zap.String("event_id", ev.ID.String()), zap.String("event_type", ev.EventType),
+		zap.Int("attempt", attempt), zap.Int("max_attempts", licenseMaxDeliver), zap.Error(err))
+
+	if attempt >= licenseMaxDeliver {
+		log.Error("email.license event failed on its last attempt, dead-lettering it",
+			zap.String("dead_letter_subject", licenseDeadLetterSubject))
+		h.deadLetterLicense(ev, attempt, err)
+		h.ack(m)
+		return
+	}
+
+	delay := backoff.Delay(attempt, licenseRetryBase, licenseRetryCap)
+	log.Warn("email.license event failed, retrying later", zap.Duration("retry_in", delay))
+	if nakErr := m.NakWithDelay(delay); nakErr != nil {
+		// AckWait then redelivers it, which is still spaced out.
+		log.Warn("nak email.license event failed", zap.NamedError("nak_error", nakErr))
+	}
+}
+
+func (h *Handler) ack(m jsMessage) {
+	if err := m.Ack(); err != nil {
+		h.log.Warn("ack email.license event failed", zap.Error(err))
+	}
+}
+
+// heartbeat marks the message in progress every interval until the returned stop is called or
+// ctx ends, so JetStream does not redeliver a delivery that is still running.
+func heartbeat(ctx context.Context, m jsMessage, interval time.Duration) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				_ = m.InProgress()
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// deadLetterLicense publishes a failed licence event with its reason for an operator to inspect
+// and replay. An assign that never provisioned also emits email.mailbox.provision_failed, the
+// signal it used to send on every failure before retries existed.
+func (h *Handler) deadLetterLicense(ev *sharedevents.Event, attempts int, cause error) {
+	email, _ := ev.Payload["assigned_to_email"].(string)
+	original, _ := ev.ToJSON()
+	h.publishMailboxEvent(licenseDeadLetterSubject, ev.TenantID, email, map[string]any{
+		"original_event_id":   ev.ID.String(),
+		"original_event_type": ev.EventType,
+		"attempts":            attempts,
+		"error":               cause.Error(),
+		"original_event":      string(original),
+	})
+	if strings.EqualFold(ev.EventType, "license.assigned") && email != "" {
+		h.publishMailboxEvent("email.mailbox.provision_failed", ev.TenantID, email, map[string]any{
+			"error":    cause.Error(),
+			"attempts": attempts,
+		})
+	}
+}
+
+// handleLicenseEvent applies one licence event to Stalwart. A returned error is retryable; events
+// that can never succeed (no mailbox address, unknown type) are logged and return nil.
+func (h *Handler) handleLicenseEvent(ctx context.Context, ev *sharedevents.Event) error {
 	var p licensePayload
 	if b, err := json.Marshal(ev.Payload); err == nil {
 		_ = json.Unmarshal(b, &p)
@@ -154,7 +287,7 @@ func (h *Handler) handleLicenseEvent(msg *nats.Msg) {
 	if p.Email == "" {
 		h.log.Warn("email.license event missing assigned_to_email, skipping",
 			zap.String("event_type", ev.EventType), zap.String("event_id", ev.ID.String()))
-		return
+		return nil
 	}
 
 	// Lower-cased because subscriptions-api published manual assigns as
@@ -172,15 +305,11 @@ func (h *Handler) handleLicenseEvent(msg *nats.Msg) {
 		}
 		secret, err := h.stalwart.CreateMailbox(ctx, spec)
 		if err != nil {
-			h.log.Error("provision mailbox failed", zap.String("email", p.Email), zap.Error(err))
-			h.publishMailboxEvent("email.mailbox.provision_failed", ev.TenantID, p.Email, map[string]any{
-				"error": err.Error(),
-			})
-			return
+			return fmt.Errorf("provision mailbox %s: %w", p.Email, err)
 		}
 		if secret == "" {
 			h.log.Info("mailbox already provisioned, skipping", zap.String("email", p.Email))
-			return
+			return nil
 		}
 		// The initial secret is intentionally NOT included in this event's
 		// payload — NATS events are at-least-once and can be replayed/logged
@@ -201,30 +330,29 @@ func (h *Handler) handleLicenseEvent(msg *nats.Msg) {
 
 	case "license.upgraded":
 		if err := h.stalwart.UpdateQuota(ctx, p.Email, int64(p.StorageQuotaGB)*1024*1024*1024); err != nil {
-			h.log.Error("upgrade mailbox quota failed", zap.String("email", p.Email), zap.Error(err))
+			return fmt.Errorf("upgrade mailbox quota %s: %w", p.Email, err)
 		}
 
 	case "license.unassigned":
 		if err := h.stalwart.SuspendMailbox(ctx, p.Email); err != nil {
-			h.log.Error("disable mailbox on unassign failed", zap.String("email", p.Email), zap.Error(err))
+			return fmt.Errorf("disable mailbox %s on unassign: %w", p.Email, err)
 		}
 
 	case "license.suspended":
 		if err := h.stalwart.SuspendMailbox(ctx, p.Email); err != nil {
-			h.log.Error("suspend mailbox failed", zap.String("email", p.Email),
-				zap.String("reason", p.SuspendReason), zap.Error(err))
-			return
+			return fmt.Errorf("suspend mailbox %s (reason %q): %w", p.Email, p.SuspendReason, err)
 		}
 		h.log.Info("mailbox suspended", zap.String("email", p.Email), zap.String("reason", p.SuspendReason))
 
 	case "license.expired":
 		if err := h.stalwart.ArchiveMailbox(ctx, p.Email); err != nil {
-			h.log.Error("archive mailbox on expiry failed", zap.String("email", p.Email), zap.Error(err))
+			return fmt.Errorf("archive mailbox %s on expiry: %w", p.Email, err)
 		}
 
 	default:
 		h.log.Debug("unhandled email.license event type", zap.String("event_type", ev.EventType))
 	}
+	return nil
 }
 
 // sendSetupNotification delivers a signed, time-limited "choose your
@@ -267,8 +395,12 @@ func (h *Handler) sendSetupNotification(ctx context.Context, tenantID uuid.UUID,
 	h.log.Info("mailbox setup notification sent", zap.String("mailbox", mailboxEmail), zap.String("notify_email", notifyEmail))
 }
 
+// handleUserDeactivated locks a deactivated user's mailbox. auth-api publishes this subject as a
+// plain core NATS message (its outbox uses the core NATS adapter, and no stream stores auth.>), so
+// there is no redelivery to lean on: a failure is logged as an error for an operator to act on.
 func (h *Handler) handleUserDeactivated(msg *nats.Msg) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), userDeactivatedTimeout)
+	defer cancel()
 
 	ev, err := sharedevents.FromJSON(msg.Data)
 	if err != nil {
@@ -284,7 +416,18 @@ func (h *Handler) handleUserDeactivated(msg *nats.Msg) {
 	// Security/offboarding lockout — independent of and faster than any
 	// billing-driven suspension. No-op if this user never had a mailbox.
 	if err := h.stalwart.SuspendMailbox(ctx, email); err != nil {
-		h.log.Warn("suspend mailbox on user deactivation failed (may not have a mailbox)",
-			zap.String("email", email), zap.Error(err))
+		if isNoMailbox(err) {
+			h.log.Debug("deactivated user has no mailbox", zap.String("email", email))
+			return
+		}
+		h.log.Error("suspend mailbox on user deactivation failed, the mailbox is still active; suspend it by hand",
+			zap.String("event_id", ev.ID.String()), zap.String("email", email), zap.Error(err))
+		return
 	}
+	h.log.Info("mailbox suspended on user deactivation", zap.String("email", email))
+}
+
+// isNoMailbox reports a Stalwart error meaning the address simply has no mailbox here.
+func isNoMailbox(err error) bool {
+	return errors.Is(err, stalwart.ErrDomainNotFound) || strings.Contains(err.Error(), "not found in Stalwart")
 }
