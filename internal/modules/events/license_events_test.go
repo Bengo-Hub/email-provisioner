@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -16,8 +17,11 @@ import (
 )
 
 type fakeMailbox struct {
-	createErr error
-	creates   int
+	createErr     error
+	creates       int
+	reactivateErr error
+	reactivated   []string
+	sent          []string // recipient of each system email
 }
 
 func (f *fakeMailbox) CreateMailbox(context.Context, stalwart.MailboxSpec) (string, error) {
@@ -26,8 +30,16 @@ func (f *fakeMailbox) CreateMailbox(context.Context, stalwart.MailboxSpec) (stri
 }
 func (f *fakeMailbox) UpdateQuota(context.Context, string, int64) error { return nil }
 func (f *fakeMailbox) SuspendMailbox(context.Context, string) error     { return nil }
-func (f *fakeMailbox) ArchiveMailbox(context.Context, string) error     { return nil }
-func (f *fakeMailbox) SendSystemEmail(context.Context, string, string, string, string) error {
+func (f *fakeMailbox) ReactivateMailbox(_ context.Context, email string) (string, error) {
+	f.reactivated = append(f.reactivated, email)
+	if f.reactivateErr != nil {
+		return "", f.reactivateErr
+	}
+	return "fresh-random-secret", nil
+}
+func (f *fakeMailbox) ArchiveMailbox(context.Context, string) error { return nil }
+func (f *fakeMailbox) SendSystemEmail(_ context.Context, _, to, _, _ string) error {
+	f.sent = append(f.sent, to)
 	return nil
 }
 
@@ -160,5 +172,76 @@ func TestIsNoMailbox(t *testing.T) {
 	}
 	if isNoMailbox(errors.New("jmap x:Account/set returned HTTP 503")) {
 		t.Fatal("a server error is not a missing mailbox")
+	}
+}
+
+func reactivatedEvent(t *testing.T, notify string) []byte {
+	t.Helper()
+	ev := sharedevents.NewEvent("license.reactivated", "email", uuid.New(), uuid.New(), map[string]any{
+		"assigned_to_email": "jane@acme.example",
+		"domain":            "acme.example",
+		"notify_email":      notify,
+	})
+	data, err := ev.ToJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestLicenseReactivatedReenablesMailboxAndSendsPasswordLink(t *testing.T) {
+	mb := &fakeMailbox{}
+	h, out := newTestHandler(mb)
+	h.tokenSecret, h.mailUIBaseURL, h.fromEmail = "test-signing-key", "https://mail.example", "no-reply@example"
+
+	m := &fakeMsg{delivered: 1}
+	h.onLicenseMsg(m, reactivatedEvent(t, "admin@acme.example"))
+
+	if m.acks != 1 || len(m.naks) != 0 {
+		t.Fatalf("acks %d naks %d, want acked", m.acks, len(m.naks))
+	}
+	if len(mb.reactivated) != 1 || mb.reactivated[0] != "jane@acme.example" {
+		t.Fatalf("ReactivateMailbox calls %v", mb.reactivated)
+	}
+	if len(mb.sent) != 1 || mb.sent[0] != "admin@acme.example" {
+		t.Fatalf("password link sent to %v, want the notify address", mb.sent)
+	}
+	if len(*out) != 1 || (*out)[0].subject != "email.mailbox.reactivated" {
+		t.Fatalf("want one email.mailbox.reactivated event, got %v", *out)
+	}
+}
+
+func TestLicenseReactivatedFailureRetriesThenDeadLetters(t *testing.T) {
+	mb := &fakeMailbox{reactivateErr: errors.New("stalwart 503")}
+	h, out := newTestHandler(mb)
+	data := reactivatedEvent(t, "")
+
+	m := &fakeMsg{delivered: 1}
+	h.onLicenseMsg(m, data)
+	if m.acks != 0 || len(m.naks) != 1 || m.naks[0] <= 0 || m.naks[0] > licenseRetryCap {
+		t.Fatalf("first failure: acks %d naks %v, want one delayed nak", m.acks, m.naks)
+	}
+
+	last := &fakeMsg{delivered: licenseMaxDeliver}
+	h.onLicenseMsg(last, data)
+	if last.acks != 1 || len(last.naks) != 0 {
+		t.Fatalf("last attempt: acks %d naks %d, want dead-lettered and acked", last.acks, len(last.naks))
+	}
+	if len(*out) != 1 || (*out)[0].subject != licenseDeadLetterSubject {
+		t.Fatalf("want exactly one dead letter, got %v", *out)
+	}
+}
+
+func TestLicenseReactivatedWithNoMailboxIsAckedWithoutRetry(t *testing.T) {
+	mb := &fakeMailbox{reactivateErr: fmt.Errorf("%w: acme.example", stalwart.ErrDomainNotFound)}
+	h, out := newTestHandler(mb)
+
+	m := &fakeMsg{delivered: 1}
+	h.onLicenseMsg(m, reactivatedEvent(t, "admin@acme.example"))
+	if m.acks != 1 || len(m.naks) != 0 {
+		t.Fatalf("acks %d naks %d, want acked: retrying cannot create the mailbox", m.acks, len(m.naks))
+	}
+	if len(mb.sent) != 0 || len(*out) != 0 {
+		t.Fatalf("nothing should be sent or published, got mails %v events %v", mb.sent, *out)
 	}
 }

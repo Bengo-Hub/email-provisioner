@@ -56,6 +56,7 @@ type mailboxAPI interface {
 	CreateMailbox(ctx context.Context, spec stalwart.MailboxSpec) (string, error)
 	UpdateQuota(ctx context.Context, email string, quotaBytes int64) error
 	SuspendMailbox(ctx context.Context, email string) error
+	ReactivateMailbox(ctx context.Context, email string) (string, error)
 	ArchiveMailbox(ctx context.Context, email string) error
 	SendSystemEmail(ctx context.Context, fromEmail, toEmail, subject, textBody string) error
 }
@@ -322,7 +323,7 @@ func (h *Handler) handleLicenseEvent(ctx context.Context, ev *sharedevents.Event
 		h.log.Info("mailbox provisioned", zap.String("email", p.Email))
 
 		if p.NotifyEmail != "" {
-			h.sendSetupNotification(ctx, ev.TenantID, p.Email, p.NotifyEmail)
+			h.sendSetupNotification(ctx, ev.TenantID, p.Email, p.NotifyEmail, false)
 		} else {
 			h.log.Warn("mailbox provisioned with no notify_email — no setup link sent, owner has no known password yet",
 				zap.String("email", p.Email))
@@ -344,6 +345,28 @@ func (h *Handler) handleLicenseEvent(ctx context.Context, ev *sharedevents.Event
 		}
 		h.log.Info("mailbox suspended", zap.String("email", p.Email), zap.String("reason", p.SuspendReason))
 
+	case "license.reactivated":
+		// Published by subscriptions-api when a suspended licence is paid (renewal) or lifted
+		// (unsuspend). Suspension cleared the credentials, so reactivating sets a fresh random
+		// secret nobody sees; the owner chooses a new password through the signed setup link.
+		if _, err := h.stalwart.ReactivateMailbox(ctx, p.Email); err != nil {
+			if isNoMailbox(err) {
+				// Nothing on the mail server to reactivate; retrying cannot change that.
+				h.log.Error("license.reactivated for an address with no mailbox; assign the licence again to provision it",
+					zap.String("event_id", ev.ID.String()), zap.String("email", p.Email), zap.Error(err))
+				return nil
+			}
+			return fmt.Errorf("reactivate mailbox %s: %w", p.Email, err)
+		}
+		h.publishMailboxEvent("email.mailbox.reactivated", ev.TenantID, p.Email, nil)
+		h.log.Info("mailbox reactivated", zap.String("email", p.Email))
+		if p.NotifyEmail != "" {
+			h.sendSetupNotification(ctx, ev.TenantID, p.Email, p.NotifyEmail, true)
+		} else {
+			h.log.Warn("mailbox reactivated with no notify_email; no password link sent, set the password from the admin console",
+				zap.String("email", p.Email))
+		}
+
 	case "license.expired":
 		if err := h.stalwart.ArchiveMailbox(ctx, p.Email); err != nil {
 			return fmt.Errorf("archive mailbox %s on expiry: %w", p.Email, err)
@@ -361,7 +384,7 @@ func (h *Handler) handleLicenseEvent(ctx context.Context, ev *sharedevents.Event
 // doesn't unwind the mailbox that was already successfully created — it's
 // logged so it can be re-sent manually, matching this bridge's existing
 // error-handling style elsewhere in this file.
-func (h *Handler) sendSetupNotification(ctx context.Context, tenantID uuid.UUID, mailboxEmail, notifyEmail string) {
+func (h *Handler) sendSetupNotification(ctx context.Context, tenantID uuid.UUID, mailboxEmail, notifyEmail string, reactivated bool) {
 	if h.tokenSecret == "" {
 		// Additive feature, not yet provisioned in this environment — skip
 		// rather than sign a token with an empty/predictable secret. See
@@ -382,6 +405,15 @@ func (h *Handler) sendSetupNotification(ctx context.Context, tenantID uuid.UUID,
 			"If you weren't expecting this, you can ignore this message.",
 		mailboxEmail, setupURL,
 	)
+	if reactivated {
+		subject = "Your Codevertex mailbox is active again"
+		body = fmt.Sprintf(
+			"The mailbox %s has been reactivated. Mail received while it was suspended is still there.\n\n"+
+				"Choose a new password here (link expires in 72 hours):\n%s\n\n"+
+				"If you weren't expecting this, you can ignore this message.",
+			mailboxEmail, setupURL,
+		)
+	}
 
 	if err := h.stalwart.SendSystemEmail(ctx, h.fromEmail, notifyEmail, subject, body); err != nil {
 		h.log.Error("send mailbox setup notification failed",
