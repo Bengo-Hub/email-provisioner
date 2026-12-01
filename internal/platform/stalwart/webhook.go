@@ -8,7 +8,10 @@ import (
 // DeliveryWebhookEvents are the events the delivery webhook subscribes to. Only permanent failures:
 // notifications-api marks the matching delivery log row as bounced and stops mailing a dead address.
 // Successful deliveries are deliberately not sent, they would be one call per email.
-var DeliveryWebhookEvents = []string{"delivery.failed"}
+// v0.16 sends delivery.failed; v1.2 never does and sends delivery.dsn-perm-fail and
+// delivery.rcpt-to-rejected instead (rehearsal 2, 2026-12-01), so all three are subscribed.
+// notifications-api maildelivery.BounceEvents must list the same names.
+var DeliveryWebhookEvents = []string{"delivery.failed", "delivery.dsn-perm-fail", "delivery.rcpt-to-rejected"}
 
 // deliveryWebhookProps builds the x:WebHook properties for the delivery feedback webhook.
 func deliveryWebhookProps(url, key string) map[string]any {

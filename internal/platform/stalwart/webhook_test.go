@@ -15,7 +15,9 @@ func TestDeliveryWebhookProps(t *testing.T) {
 		t.Fatalf("props %v", p)
 	}
 	events, _ := p["events"].(map[string]any)
-	if len(events) != 1 || events["delivery.failed"] != true {
+	// Only permanent failures, under both the v0.16 and the v1.2 event names; never delivered events.
+	if len(events) != 3 || events["delivery.failed"] != true || events["delivery.dsn-perm-fail"] != true ||
+		events["delivery.rcpt-to-rejected"] != true {
 		t.Fatalf("only permanent failures are subscribed, got %v", events)
 	}
 	key, _ := p["signatureKey"].(map[string]any)
