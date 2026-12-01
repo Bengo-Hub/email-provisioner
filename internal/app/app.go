@@ -14,6 +14,7 @@ import (
 	"github.com/bengobox/email-provisioner/internal/modules/adminaudit"
 	events "github.com/bengobox/email-provisioner/internal/modules/events"
 	"github.com/bengobox/email-provisioner/internal/modules/retention"
+	"github.com/bengobox/email-provisioner/internal/modules/sendlimits"
 	"github.com/bengobox/email-provisioner/internal/modules/setuplink"
 	"github.com/bengobox/email-provisioner/internal/modules/supportinbound"
 	"github.com/bengobox/email-provisioner/internal/platform/stalwart"
@@ -29,7 +30,9 @@ type App struct {
 	inbound *supportinbound.Reader
 	// retention purges idle drafts, nil while it is off.
 	retention *retention.Job
-	closers   []func()
+	// sendLimits keeps the per-plan sending limits on the mail server, nil while it is off.
+	sendLimits *sendlimits.Reconciler
+	closers    []func()
 }
 
 // New builds the app: config, logger, Stalwart client, NATS connection and subscriptions, the
@@ -58,8 +61,20 @@ func New(ctx context.Context) (*App, error) {
 
 	stalwartClient := stalwart.New(cfg.StalwartAdminURL, cfg.StalwartAdminUser, cfg.StalwartAdminPassword)
 
+	a := &App{cfg: cfg, log: log, nats: nc}
+	rdb, closers := buildRedis(ctx, cfg, log)
+	a.closers = closers
+	// Built before the consumer subscribes, so every licence event can ask it for a reconcile.
+	a.sendLimits = buildSendLimits(cfg, log, stalwartClient, rdb)
+
 	handler := events.New(log, stalwartClient, cfg.ProvisioningTokenSecret, cfg.MailUIBaseURL, cfg.PlatformFromEmail)
+	if a.sendLimits != nil {
+		handler.SetSendLimitsNotifier(a.sendLimits)
+	}
 	if err := handler.Subscribe(nc, js); err != nil {
+		for _, c := range a.closers {
+			c()
+		}
 		nc.Close()
 		return nil, err
 	}
@@ -68,9 +83,6 @@ func New(ctx context.Context) (*App, error) {
 		log.Error("INTERNAL_SERVICE_KEY is not set: every /internal route will answer 401 until it is")
 	}
 
-	a := &App{cfg: cfg, log: log, nats: nc}
-	rdb, closers := buildRedis(ctx, cfg, log)
-	a.closers = closers
 	a.inbound = buildSupportInbound(cfg, log, stalwartClient, js, rdb)
 	a.retention = buildRetention(cfg, log, stalwartClient, rdb)
 
@@ -109,6 +121,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.retention != nil {
 		go a.retention.Run(ctx)
+	}
+	if a.sendLimits != nil {
+		go a.sendLimits.Run(ctx)
 	}
 
 	errCh := make(chan error, 1)

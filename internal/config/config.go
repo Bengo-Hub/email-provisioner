@@ -44,7 +44,8 @@ type Config struct {
 	MailUIBaseURL           string `envconfig:"MAIL_UI_BASE_URL" default:"https://webmail.codevertexafrica.com"`
 	PlatformFromEmail       string `envconfig:"PLATFORM_FROM_EMAIL" default:"no-reply@codevertexafrica.com"`
 
-	// SubscriptionsAPIBaseURL is declared for future entitlement lookups and not called yet.
+	// SubscriptionsAPIBaseURL is subscriptions-api's in-cluster origin; the sending-limits
+	// reconciler reads each mailbox's plan limits from it.
 	SubscriptionsAPIBaseURL string `envconfig:"SUBSCRIPTION_BASE_URL"`
 	// InternalServiceKey guards every /internal/* route (X-API-Key, httpware.ValidServiceKey).
 	// Optional at startup: when it is empty the routes refuse every call (fail closed) and the
@@ -91,6 +92,31 @@ type Config struct {
 	// bypassing PgBouncer) is preferred for the advisory-locked migration.
 	PostgresURL        string `envconfig:"POSTGRES_URL"`
 	PostgresMigrateURL string `envconfig:"POSTGRES_MIGRATE_URL"`
+
+	// Per-plan sending limits (2026-12-01). Each plan's limits come from subscriptions-api
+	// (features_json) and become Stalwart throttle rules; nothing here sets a tier. The reconciler
+	// needs SUBSCRIPTION_BASE_URL, INTERNAL_SERVICE_KEY and STALWART_SCHEMA=v1, and stays off with
+	// a log line otherwise. The SEND_LIMIT_DEFAULT_* values are the platform floor for every other
+	// signed-in sender (0 turns that window off); SEND_LIMIT_EXEMPT lists platform senders the floor
+	// never applies to (transactional no-reply, the support desk).
+	SendLimitsEnabled                bool          `envconfig:"SEND_LIMITS_ENABLED" default:"true"`
+	SendLimitsInterval               time.Duration `envconfig:"SEND_LIMITS_INTERVAL" default:"15m"`
+	SendLimitDefaultPerMinute        int           `envconfig:"SEND_LIMIT_DEFAULT_PER_MINUTE" default:"20"`
+	SendLimitDefaultPerHour          int           `envconfig:"SEND_LIMIT_DEFAULT_PER_HOUR" default:"200"`
+	SendLimitDefaultPerDay           int           `envconfig:"SEND_LIMIT_DEFAULT_PER_DAY" default:"1000"`
+	SendLimitDefaultRecipientsPerDay int           `envconfig:"SEND_LIMIT_DEFAULT_RECIPIENTS_PER_DAY" default:"2000"`
+	SendLimitExempt                  string        `envconfig:"SEND_LIMIT_EXEMPT" default:"no-reply@codevertexafrica.com,support@codevertexafrica.com"`
+}
+
+// SendLimitExemptList splits SendLimitExempt into trimmed, non-empty entries.
+func (c *Config) SendLimitExemptList() []string {
+	var out []string
+	for _, a := range strings.Split(c.SendLimitExempt, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // SupportAccounts splits SupportInboundAccounts into trimmed, lower-cased, de-duplicated addresses.

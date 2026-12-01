@@ -82,6 +82,26 @@ type Handler struct {
 	tokenSecret   string
 	mailUIBaseURL string
 	fromEmail     string
+
+	// sendLimits is told when a licence event may have moved a mailbox between sending-limit tiers.
+	// Notify never blocks; the reconcile runs on its own goroutine, so it can never hold up an ack.
+	sendLimits interface{ Notify() }
+}
+
+// SetSendLimitsNotifier wires the sending-limits reconciler (nil leaves it off).
+func (h *Handler) SetSendLimitsNotifier(n interface{ Notify() }) { h.sendLimits = n }
+
+// sendLimitEvents are the licence events after which a mailbox's tier may differ.
+var sendLimitEvents = map[string]bool{
+	"license.assigned": true, "license.upgraded": true, "license.downgraded": true, "license.unassigned": true,
+	"license.suspended": true, "license.reactivated": true, "license.expired": true,
+}
+
+// notifySendLimits asks for a reconcile after a successfully handled licence event.
+func (h *Handler) notifySendLimits(eventType string) {
+	if h.sendLimits != nil && sendLimitEvents[strings.ToLower(eventType)] {
+		h.sendLimits.Notify()
+	}
 }
 
 // New builds the event handler. tokenSecret/mailUIBaseURL/fromEmail wire the
@@ -196,6 +216,7 @@ func (h *Handler) onLicenseMsg(m jsMessage, data []byte) {
 	cancel()
 	if err == nil {
 		h.ack(m)
+		h.notifySendLimits(ev.EventType)
 		return
 	}
 
@@ -213,6 +234,9 @@ func (h *Handler) onLicenseMsg(m jsMessage, data []byte) {
 			zap.String("dead_letter_subject", licenseDeadLetterSubject))
 		h.deadLetterLicense(ev, attempt, err)
 		h.ack(m)
+		// The licence itself changed in subscriptions-api even though the mailbox call failed, and
+		// the limits come from there, so the tiers still follow it.
+		h.notifySendLimits(ev.EventType)
 		return
 	}
 

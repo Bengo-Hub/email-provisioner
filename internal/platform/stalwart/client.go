@@ -70,12 +70,9 @@ type MailboxSpec struct {
 	// Description is an optional label stored on the x:Account (for example "Support ingest").
 	// x:Account/query already filters on name and description, so the property exists.
 	Description string `json:"description,omitempty"`
-	// Rate-limiter tier values (Part 6, Layer 1) are meant to be written
-	// directly into Stalwart's queue.limiter.inbound TOML config at
-	// license-assign time, not via any per-account JMAP field (none exists).
-	// That write path is not yet implemented (plan §13.3) — these are kept
-	// on the spec so callers can already pass them once it is, but
-	// CreateMailbox below does not consume them today.
+	// Sending limits are not per-account fields (Stalwart has none). They are enforced by
+	// x:MtaInboundThrottle rules that internal/modules/sendlimits keeps in step with the plan data
+	// in subscriptions-api; CreateMailbox does not use these values.
 	MaxSendsPerDay      int `json:"-"`
 	MaxSendsPerHour     int `json:"-"`
 	MaxSendsPerMinute   int `json:"-"`
